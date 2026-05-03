@@ -73,6 +73,11 @@ def group_listings(listings: List[Dict[str, Any]], threshold: int = 85) -> List[
     for it in listings:
         title = normalize_text(it.get("title", ""))
         address = normalize_text(it.get("address", ""))
+        
+        # Debug: log if we have empty or very short data
+        if len(title) < 10 and len(address) < 10:
+            print(f"WARNING: Listing has minimal data - title: '{title[:50]}', address: '{address[:50]}', url: {it.get('url', 'N/A')}")
+        
         # Store both separately for multi-stage matching
         keys.append((title, address, title + " " + address))
 
@@ -84,37 +89,41 @@ def group_listings(listings: List[Dict[str, Any]], threshold: int = 85) -> List[
             title_a, addr_a, combined_a = keys[i]
             title_b, addr_b, combined_b = keys[j]
             
-            if not combined_a or not combined_b:
+            # Skip if both listings have insufficient data
+            if (not title_a or len(title_a) < 5) and (not addr_a or len(addr_a) < 5):
+                continue
+            if (not title_b or len(title_b) < 5) and (not addr_b or len(addr_b) < 5):
+                continue
+            
+            # Don't group if combined text is too short (likely missing data)
+            if len(combined_a) < 10 or len(combined_b) < 10:
                 continue
             
             # Multi-factor matching:
             # 1. Title similarity must be high
-            title_score = fuzz.token_set_ratio(title_a, title_b) if title_a and title_b else 0
+            title_score = fuzz.token_set_ratio(title_a, title_b) if (title_a and title_b and len(title_a) >= 5 and len(title_b) >= 5) else 0
             
             # 2. Address similarity should also be considered
-            addr_score = fuzz.token_set_ratio(addr_a, addr_b) if addr_a and addr_b else 0
+            addr_score = fuzz.token_set_ratio(addr_a, addr_b) if (addr_a and addr_b and len(addr_a) >= 5 and len(addr_b) >= 5) else 0
             
             # 3. Combined score
             combined_score = fuzz.token_set_ratio(combined_a, combined_b)
             
-            # Match only if:
-            # - Combined score is very high (>=threshold), OR
-            # - Both title and address scores are reasonably high
+            # Much stricter matching - BOTH conditions must be met:
+            # 1. Combined score must be very high (>=90, not 85)
+            # 2. At least one of: title score >=85 OR address score >=85
             match = False
-            if combined_score >= threshold:
-                # High combined similarity
-                match = True
-            elif title_score >= 80 and addr_score >= 75:
-                # Both title and address are similar
-                match = True
+            if combined_score >= 90:
+                if title_score >= 85 or addr_score >= 85:
+                    match = True
             
-            # Additional check: if prices are vastly different (>50%), require higher similarity
+            # Additional check: if prices are vastly different (>30%), require near-perfect match
             price_a = float(listings[i].get("price") or 0)
             price_b = float(listings[j].get("price") or 0)
             if price_a > 0 and price_b > 0:
                 price_ratio = max(price_a, price_b) / min(price_a, price_b)
-                if price_ratio > 1.5 and combined_score < 95:
-                    # Very different prices require near-perfect match
+                if price_ratio > 1.3 and combined_score < 95:
+                    # Different prices require near-perfect match
                     match = False
             
             if match:

@@ -1,9 +1,10 @@
 """
 Simple scraper interface for spitogatos.gr (demo-first).
 
-fetch_listings(location, live=False)
+fetch_listings(location, live=False, render_js=False)
 - If live=False returns sample data suitable for testing grouping and UI.
-- If live=True attempts to fetch HTML via requests and parse listing items. The CSS selectors are placeholders and must be updated after inspecting the site.
+- If live=True attempts to fetch HTML via requests and parse listing items.
+- Uses rotating proxies to avoid bot detection.
 
 Notes: If the site requires Javascript, use Playwright and render pages before parsing.
 """
@@ -13,6 +14,85 @@ import time
 import urllib.parse
 import requests
 from bs4 import BeautifulSoup
+import random
+
+
+# Proxy rotation list - free proxies
+FREE_PROXIES = [
+    "http://proxy.example.com:8080",  # placeholder
+    # We'll fetch real proxies dynamically
+]
+
+def get_free_proxies() -> List[str]:
+    """Fetch a list of free proxies from public sources, with fallbacks."""
+    proxies = []
+    
+    # Try multiple free proxy sources
+    proxy_sources = [
+        # ProxyScrape API
+        {
+            "url": "https://api.proxyscrape.com/v2/?request=get&protocol=http&timeout=10000&ssl=all&anonymity=all&country=all",
+            "parse": lambda r: [f"http://{p.strip()}" for p in r.text.strip().split("\n") if p.strip() and "." in p and "Invalid" not in p][:10]
+        },
+        # Proxy List Download API
+        {
+            "url": "https://www.proxy-list.download/api/v1/get?type=http",
+            "parse": lambda r: [f"http://{p}" for p in (r.json().get("LISTA") or [])[:10]]
+        },
+    ]
+    
+    for source in proxy_sources:
+        try:
+            print(f"Fetching proxies from {source['url'].split('/')[2]}...")
+            response = requests.get(source["url"], timeout=5)
+            if response.status_code == 200:
+                try:
+                    proxy_list = source["parse"](response)
+                    # Validate that we got actual proxy IPs
+                    valid_proxies = [p for p in proxy_list if p and ("." in p or p == "http://localhost")]
+                    if valid_proxies:
+                        proxies.extend(valid_proxies)
+                        print(f"✓ Got {len(valid_proxies)} proxies")
+                        break
+                except Exception as e:
+                    print(f"  Parse error: {e}")
+        except Exception as e:
+            print(f"  Fetch error: {e}")
+    
+    # Fallback: Use a few commonly available proxy providers (free tier)
+    if not proxies or len(proxies) < 3:
+        print("Using fallback proxy strategy (direct + retries)")
+        # Free tier proxies that sometimes work
+        fallback_proxies = [
+            # Note: These are examples; in production you'd use a paid service
+            # For now we rely on direct requests with retry logic
+        ]
+        proxies.extend(fallback_proxies)
+    
+    # Always include option for no proxy (direct connection) as a fallback
+    if None not in proxies:
+        proxies.append(None)
+    
+    print(f"Proxy list ready: {len(proxies)} total options")
+    return proxies
+
+def get_random_proxy() -> Optional[Dict]:
+    """Get a random proxy from the list."""
+    try:
+        proxies = get_free_proxies()
+        proxy_url = random.choice(proxies)
+        
+        if proxy_url is None:
+            return None
+        
+        return {
+            "http": proxy_url,
+            "https": proxy_url,
+        }
+    except Exception as e:
+        print(f"Error getting proxy: {e}")
+        return None
+
 
 
 def sample_listings(location: str = "Athens") -> List[Dict]:
@@ -129,33 +209,79 @@ def fetch_listings(location: str, live: bool = False, render_js: bool = False) -
             base = f"{base}/selida-{page}"
         return base
 
-    def get_rendered_html(url: str, timeout_ms: int = 15000) -> Optional[str]:
+    def get_rendered_html(url: str, timeout_ms: int = 20000) -> Optional[str]:
         """Use Playwright to render the page and return full HTML. Return None if not available/fails."""
         try:
             from playwright.sync_api import sync_playwright
-        except Exception:
+        except Exception as e:
+            print(f"Import error: {e}")
             return None
         try:
             with sync_playwright() as p:
-                browser = p.chromium.launch(headless=True)
+                browser = p.chromium.launch(
+                    headless=True,
+                    args=[
+                        '--disable-blink-features=AutomationControlled',
+                        '--no-sandbox',
+                    ]
+                )
                 ctx = browser.new_context(
                     user_agent=headers["User-Agent"],
                     locale="el-GR",
+                    viewport={"width": 1920, "height": 1080},
                     java_script_enabled=True,
+                    extra_http_headers={
+                        "Accept-Language": "el-GR,el;q=0.9,en;q=0.8",
+                        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    }
                 )
                 page = ctx.new_page()
-                page.set_default_timeout(timeout_ms)
-                page.goto(url, wait_until="domcontentloaded")
-                # Try to wait for listings container if present; fall back to network idle
+                
+                # Apply stealth patches manually
                 try:
-                    page.wait_for_load_state("networkidle")
+                    # Remove webdriver flag
+                    page.add_init_script("""
+                        Object.defineProperty(navigator, 'webdriver', {
+                            get: () => false,
+                        });
+                    """)
+                except:
+                    pass
+                
+                page.set_default_timeout(timeout_ms)
+                
+                # Navigate and wait for content
+                page.goto(url, wait_until="domcontentloaded")
+                
+                # Wait a bit for JS to render
+                time.sleep(3)
+                
+                # Try to wait for network idle
+                try:
+                    page.wait_for_load_state("networkidle", timeout=10000)
                 except Exception:
                     pass
+                
+                # Check if we hit a captcha/block page
                 html = page.content()
+                
+                # Save HTML for debugging
+                if "athina-kentro" in url or "athina" in url:
+                    try:
+                        with open("/tmp/spitogatos_debug.html", "w", encoding="utf-8") as f:
+                            f.write(html[:50000])  # first 50k chars
+                        print(f"DEBUG: Saved HTML snapshot to /tmp/spitogatos_debug.html")
+                    except:
+                        pass
+                
+                if "pardon our interruption" in html.lower() or "captcha" in html.lower():
+                    print(f"WARNING: Detected blocking page for URL: {url}")
+                
                 ctx.close()
                 browser.close()
                 return html
-        except Exception:
+        except Exception as e:
+            print(f"ERROR in get_rendered_html: {e}")
             return None
 
     def fetch_html(url: str, use_js: bool = False) -> Optional[str]:
@@ -163,12 +289,68 @@ def fetch_listings(location: str, live: bool = False, render_js: bool = False) -
             html = get_rendered_html(url)
             if html:
                 return html
-        try:
-            resp = requests.get(url, headers=headers, timeout=20)
-            resp.raise_for_status()
-            return resp.text
-        except Exception:
-            return None
+        
+        # Try with rotating proxies first, then without
+        max_retries = 3
+        for attempt in range(max_retries):
+            try:
+                # Vary request strategy between attempts
+                current_headers = headers.copy()
+                
+                # On attempt 2+, add more realistic browser headers
+                if attempt >= 1:
+                    current_headers.update({
+                        "Accept-Encoding": "gzip, deflate, br",
+                        "Cache-Control": "max-age=0",
+                        "Pragma": "no-cache",
+                        "Referer": "https://www.google.com/",
+                        "Sec-CH-UA": '"Not A(Brand";v="99", "Google Chrome";v="120"',
+                        "Sec-Fetch-Dest": "document",
+                        "Sec-Fetch-Mode": "navigate",
+                        "Sec-Fetch-Site": "none",
+                    })
+                
+                proxy_config = get_random_proxy()
+                
+                print(f"Attempt {attempt + 1}/{max_retries} for {url[:50]}...")
+                if proxy_config:
+                    print(f"  Using proxy: {proxy_config.get('http', 'direct')}")
+                    resp = requests.get(url, headers=current_headers, timeout=20, proxies=proxy_config)
+                else:
+                    print(f"  Using direct connection (no proxy)")
+                    resp = requests.get(url, headers=current_headers, timeout=20)
+                
+                print(f"  Response: {resp.status_code}")
+                
+                # Check if blocked
+                if resp.status_code == 405 or "pardon our interruption" in resp.text.lower():
+                    print(f"  Site returned blocking page")
+                    if attempt < max_retries - 1:
+                        # Exponential backoff
+                        wait_time = (2 ** attempt) + random.uniform(0, 2)
+                        print(f"  Waiting {wait_time:.1f}s before retry...")
+                        time.sleep(wait_time)
+                    continue
+                
+                resp.raise_for_status()
+                return resp.text
+            except requests.exceptions.ProxyError as e:
+                print(f"  Proxy error: {e}")
+                if attempt < max_retries - 1:
+                    time.sleep(1 + random.uniform(0, 2))
+                    continue
+            except requests.exceptions.RequestException as e:
+                print(f"  Connection error: {e}")
+                if attempt < max_retries - 1:
+                    time.sleep(1 + random.uniform(0, 2))
+                    continue
+            except Exception as e:
+                print(f"  Unexpected error: {e}")
+                if attempt < max_retries - 1:
+                    time.sleep(1 + random.uniform(0, 2))
+                    continue
+        
+        return None
 
     def find_listing_links_from_search(html: str) -> List[str]:
         soup = BeautifulSoup(html, "html.parser")
@@ -224,7 +406,118 @@ def fetch_listings(location: str, live: bool = False, render_js: bool = False) -
 
         return list(hrefs)
 
-    def parse_listing_page(html: str, url: str) -> Dict:
+    def parse_listing_cards_from_search(html: str) -> List[Dict]:
+        """Extract listing data directly from search result cards instead of visiting each page."""
+        soup = BeautifulSoup(html, "html.parser")
+        listings = []
+        
+        # Try multiple patterns for listing cards
+        # Pattern 1: Common card/item containers
+        cards = soup.find_all(['article', 'div'], class_=re.compile(r'listing|card|item|property|result', re.I))
+        
+        # Pattern 2: If no cards found, try data attributes
+        if not cards:
+            cards = soup.find_all(attrs={"data-id": True})
+        
+        # Pattern 3: Try finding any container with listing links
+        if not cards:
+            for a in soup.find_all("a", href=re.compile(r'/aggelia')):
+                parent = a.find_parent(['article', 'div', 'li'])
+                if parent and parent not in cards:
+                    cards.append(parent)
+        
+        seen_urls = set()
+        
+        for card in cards:
+            try:
+                # Extract URL
+                url = None
+                link = card.find("a", href=re.compile(r'/aggelia'))
+                if link:
+                    url = urllib.parse.urljoin("https://www.spitogatos.gr/", link["href"])
+                    if url in seen_urls:
+                        continue
+                    seen_urls.add(url)
+                else:
+                    continue
+                
+                # Extract ID
+                listing_id = url.split("/")[-1] if url else None
+                
+                # Extract title - try multiple selectors
+                title = None
+                for sel in [
+                    card.find("h2"),
+                    card.find("h3"),
+                    card.find(class_=re.compile(r'title', re.I)),
+                    card.find(attrs={"data-title": True}),
+                    link
+                ]:
+                    if sel:
+                        title = sel.get_text(strip=True) or sel.get("data-title") or sel.get("title")
+                        if title:
+                            break
+                
+                # Extract price
+                price = 0
+                price_el = card.find(class_=re.compile(r'price', re.I)) or card.find(string=re.compile(r'€\s*[\d.,]+'))
+                if price_el:
+                    price_text = price_el if isinstance(price_el, str) else price_el.get_text()
+                    price_match = re.search(r'€?\s*([\d.,]+)', price_text)
+                    if price_match:
+                        pnum = price_match.group(1).replace('.', '').replace(',', '.')
+                        try:
+                            price = float(pnum)
+                        except:
+                            pass
+                
+                # Extract address/location
+                address = None
+                loc_el = card.find(class_=re.compile(r'location|address|area', re.I))
+                if loc_el:
+                    address = loc_el.get_text(strip=True)
+                
+                # Extract agent
+                agent = None
+                agent_el = card.find(class_=re.compile(r'agent|agency|broker', re.I)) or card.find("a", href=re.compile(r'/mesites/'))
+                if agent_el:
+                    agent = agent_el.get_text(strip=True)
+                
+                # Extract photo
+                photo = None
+                img = card.find("img")
+                if img:
+                    for attr in ["src", "data-src", "data-original", "data-lazy"]:
+                        src = img.get(attr)
+                        if src:
+                            if src.startswith("//"):
+                                photo = "https:" + src
+                            elif src.startswith("/"):
+                                photo = urllib.parse.urljoin("https://www.spitogatos.gr/", src)
+                            elif src.startswith("http"):
+                                photo = src
+                            if photo:
+                                break
+                
+                if not photo:
+                    photo = "https://via.placeholder.com/120x90?text=No+Photo"
+                
+                # Only add if we have at least a title or address
+                if title or address:
+                    listings.append({
+                        "id": listing_id or url,
+                        "title": title or "",
+                        "address": address or "",
+                        "price": price,
+                        "agent": agent or "",
+                        "url": url,
+                        "photo": photo,
+                    })
+            except Exception as e:
+                print(f"Error parsing card: {e}")
+                continue
+        
+        return listings
         soup = BeautifulSoup(html, "html.parser")
         # title
         title = None
@@ -363,14 +656,15 @@ def fetch_listings(location: str, live: bool = False, render_js: bool = False) -
             return candidates[0][1]
         return None
 
-    # Collect listing links with proper pagination discovery
+    # Collect listing data with proper pagination discovery
+    # NEW APPROACH: Extract data from search results instead of visiting each listing
     listings = []
     seen = set()
     max_pages_total = 5  # safety cap
-    max_listings = 120   # allow more when paginating
     pages_fetched = 0
     next_url = make_search_url(location, 1)
     visited_pages = set()
+    
     while next_url and pages_fetched < max_pages_total:
         if next_url in visited_pages:
             break
@@ -379,37 +673,28 @@ def fetch_listings(location: str, live: bool = False, render_js: bool = False) -
             html = fetch_html(next_url, use_js=render_js)
             if not html:
                 break
-            links = find_listing_links_from_search(html)
-            for L in links:
-                if L not in seen:
-                    seen.add(L)
+            
+            # Extract listings directly from this search page
+            page_listings = parse_listing_cards_from_search(html)
+            for listing in page_listings:
+                url = listing.get("url")
+                if url and url not in seen:
+                    seen.add(url)
+                    listings.append(listing)
+            
             pages_fetched += 1
-            if len(seen) >= max_listings:
+            print(f"Page {pages_fetched}: found {len(page_listings)} listings (total: {len(listings)})")
+            
+            if len(listings) >= 120:  # cap
                 break
+            
             # discover next page from the HTML
             nurl = find_next_page_url(html, next_url)
             next_url = nurl
-            time.sleep(0.6)
-        except Exception:
+            time.sleep(0.8)
+        except Exception as e:
+            print(f"Error fetching page: {e}")
             break
-
-    # Now fetch individual listing pages (limited)
-    for i, url in enumerate(list(seen)):
-        if i >= max_listings:
-            break
-        try:
-            html = fetch_html(url, use_js=False) if not render_js else fetch_html(url, use_js=False)
-            # we default to non-JS for detail pages for speed; if missing core fields, optionally retry with JS
-            if not html:
-                html = fetch_html(url, use_js=render_js)
-            if not html:
-                continue
-            item = parse_listing_page(html, url)
-            listings.append(item)
-        except Exception:
-            # skip problematic listing
-            continue
-        time.sleep(0.6)
 
     # In live mode: if we couldn't fetch any listings, return empty list (no silent demo fallback)
     if not listings:

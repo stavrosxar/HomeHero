@@ -107,6 +107,19 @@ def search():
   live = mode == "live"
   render_js = bool(request.form.get("render_js"))
   listings = fetch_listings(location, live=live, render_js=render_js)
+  
+  # Debug: log first 3 listings to see what data we're getting
+  if listings:
+    print(f"\n=== DEBUG: First 3 listings ===")
+    for i, lst in enumerate(listings[:3]):
+      print(f"Listing {i+1}:")
+      print(f"  Title: {lst.get('title', 'N/A')[:100]}")
+      print(f"  Address: {lst.get('address', 'N/A')[:100]}")
+      print(f"  Price: {lst.get('price', 'N/A')}")
+      print(f"  Agent: {lst.get('agent', 'N/A')[:50]}")
+      print(f"  URL: {lst.get('url', 'N/A')}")
+    print("================================\n")
+  
   if live and not listings:
     # Render an empty-results page with guidance for live mode
     groups = []
